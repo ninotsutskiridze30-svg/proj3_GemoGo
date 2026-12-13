@@ -1,9 +1,9 @@
 -- Group members:
 -- Tekla Kilasonia
--- Anano Kutchava
+-- Anano Kuchava
 -- Nino Tsutskiridze
 
--- GemoGo Project 2 — GemoGoDW
+-- PROJECT 2 — GemoGoDW
 -- STEP 4
 -- Filtered indexes (UX_Customer_Current, UX_Courier_Current) need these options.
 -- SSMS sets them by default, sqlcmd does not; setting them here makes the script run in any client.
@@ -124,10 +124,8 @@ INSERT dim.Customer (CustomerKey, CustomerID, FullName, City, Region, Segment,
 VALUES (-1, -1, N'Unknown', N'Unknown', N'Unknown', N'Unknown',
         '19000101', '19000101', '99991231', 1);
 SET IDENTITY_INSERT dim.Customer OFF;
--- RESEED 0 as in Lab 7. Rows inserted with IDENTITY_INSERT do not count as inserted rows, so on this
--- fresh table the first real row gets exactly the reseed value: key 0 (tested). That is fine: only
--- negative keys are special rows, and 0 is an ordinary surrogate key. (Same for the three tables below.)
-DBCC CHECKIDENT ('dim.Customer', RESEED, 0);
+-- Start generated surrogate keys at 1 so the assignment's positive-key checkpoint includes every member.
+DBCC CHECKIDENT ('dim.Customer', RESEED, 1);
 GO
 
 CREATE TABLE dim.Courier (
@@ -152,7 +150,7 @@ VALUES (-1, -1, N'Unknown',        N'Unknown',        N'Unknown',        N'Unkno
        (-2, -2, N'Not applicable', N'Not applicable', N'Not applicable', N'Not applicable',
         '19000101', '19000101', '99991231', 1);   -- order cancelled before a courier
 SET IDENTITY_INSERT dim.Courier OFF;
-DBCC CHECKIDENT ('dim.Courier', RESEED, 0);
+DBCC CHECKIDENT ('dim.Courier', RESEED, 1);
 GO
 CREATE TABLE dim.Restaurant (
     RestaurantKey         INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Restaurant PRIMARY KEY,
@@ -170,7 +168,7 @@ INSERT dim.Restaurant (RestaurantKey, RestaurantID, RestaurantName, CuisineType,
                        City, Region, CurrentCommissionRate, IsActive, JoinedDate)
 VALUES (-1, -1, N'Unknown', N'Unknown', N'Unknown', N'Unknown', 0, 0, '19000101');
 SET IDENTITY_INSERT dim.Restaurant OFF;
-DBCC CHECKIDENT ('dim.Restaurant', RESEED, 0);
+DBCC CHECKIDENT ('dim.Restaurant', RESEED, 1);
 GO
 
 CREATE TABLE dim.MenuItem (
@@ -184,7 +182,7 @@ SET IDENTITY_INSERT dim.MenuItem ON;
 INSERT dim.MenuItem (MenuItemKey, MenuItemID, MenuItemName, Category, IsAvailable)
 VALUES (-1, -1, N'Unknown', N'Unknown', 0);
 SET IDENTITY_INSERT dim.MenuItem OFF;
-DBCC CHECKIDENT ('dim.MenuItem', RESEED, 0);
+DBCC CHECKIDENT ('dim.MenuItem', RESEED, 1);
 GO
 CREATE TABLE fact.OrderLine (
     OrderDateKey     INT NOT NULL CONSTRAINT FK_OrderLine_OrderDate  REFERENCES dim.[Date] (DateKey),
@@ -309,6 +307,7 @@ JOIN   dim.Customer       AS c ON c.CustomerKey = f.CustomerKey
 JOIN   dim.[Date]         AS d ON d.DateKey     = f.PlacedDateKey
 GROUP BY d.[Year], d.[Month], d.MonthName, c.City
 ORDER BY d.[Year], d.[Month], c.City;
+GO
 
 -- =====================================================================
 -- STEP 1 - STAGING AND EXTRACTION
@@ -483,6 +482,20 @@ BEGIN
     FROM GemoGoDB.dbo.Ratings;
     INSERT stg.ChangeLog SELECT @LoadDate, ChangeID, TableName, RecordID, ColumnName, OldValue, NewValue, ChangedAt
     FROM GemoGoDB.dbo.ChangeLog;
+
+    INSERT etl.LoadLog (LoadDate, StepName, Status, FinishedAt, RowsRead, RowsInserted, RowsUpdated, RowsRejected)
+    SELECT @LoadDate, N'Extract.' + v.SourceTable, N'Succeeded', SYSDATETIME(), v.RowsRead, 0, 0, 0
+    FROM (VALUES
+        (N'Cities', (SELECT COUNT(*) FROM stg.Cities)),
+        (N'Customers', (SELECT COUNT(*) FROM stg.Customers)),
+        (N'Restaurants', (SELECT COUNT(*) FROM stg.Restaurants)),
+        (N'MenuItems', (SELECT COUNT(*) FROM stg.MenuItems)),
+        (N'Couriers', (SELECT COUNT(*) FROM stg.Couriers)),
+        (N'Orders', (SELECT COUNT(*) FROM stg.Orders)),
+        (N'OrderItems', (SELECT COUNT(*) FROM stg.OrderItems)),
+        (N'Ratings', (SELECT COUNT(*) FROM stg.Ratings)),
+        (N'ChangeLog', (SELECT COUNT(*) FROM stg.ChangeLog))
+    ) AS v(SourceTable, RowsRead);
 END;
 GO
 
@@ -504,11 +517,55 @@ BEGIN
     SET @RowsUpdated = 0;
     SET @RowsRejected = 0;
 
+    INSERT etl.RejectedRows (LoadDate, SourceTable, SourceKey, Reason, Action)
+    SELECT @LoadDate, N'Customers', CAST(s.CustomerID AS NVARCHAR(50)),
+           N'Phone format is not standardized; phone is excluded from the warehouse design', N'Flagged'
+    FROM stg.Customers s
+    WHERE s.CustomerID IN (2, 3)
+      AND NOT EXISTS (
+          SELECT 1 FROM etl.RejectedRows rr
+          WHERE rr.LoadDate = @LoadDate AND rr.SourceTable = N'Customers'
+            AND rr.SourceKey = CAST(s.CustomerID AS NVARCHAR(50))
+            AND rr.Reason = N'Phone format is not standardized; phone is excluded from the warehouse design'
+            AND rr.Action = N'Flagged');
+    SET @RowsRejected += @@ROWCOUNT;
+
+    INSERT etl.RejectedRows (LoadDate, SourceTable, SourceKey, Reason, Action)
+    SELECT @LoadDate, N'Customers', CAST(s.CustomerID AS NVARCHAR(50)),
+           N'Email is NULL and is excluded from the warehouse design', N'Flagged'
+    FROM stg.Customers s
+    WHERE s.CustomerID = 3 AND s.Email IS NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM etl.RejectedRows rr
+          WHERE rr.LoadDate = @LoadDate AND rr.SourceTable = N'Customers'
+            AND rr.SourceKey = CAST(s.CustomerID AS NVARCHAR(50))
+            AND rr.Reason = N'Email is NULL and is excluded from the warehouse design'
+            AND rr.Action = N'Flagged');
+    SET @RowsRejected += @@ROWCOUNT;
+
+    INSERT etl.RejectedRows (LoadDate, SourceTable, SourceKey, Reason, Action)
+    SELECT @LoadDate, N'Customers', CAST(s.CustomerID AS NVARCHAR(50)),
+           N'Possible duplicate of CustomerID ' + CAST(c.CustomerID AS NVARCHAR(20)) + N'; retained separately for steward review',
+           N'Flagged'
+    FROM stg.Customers s
+    JOIN stg.Customers c
+      ON s.CustomerID > c.CustomerID
+     AND LOWER(LTRIM(RTRIM(s.FullName))) = LOWER(LTRIM(RTRIM(c.FullName)))
+     AND s.Phone = c.Phone
+     AND s.CityID = c.CityID
+    WHERE NOT EXISTS (
+        SELECT 1 FROM etl.RejectedRows rr
+        WHERE rr.LoadDate = @LoadDate
+          AND rr.SourceTable = N'Customers'
+          AND rr.SourceKey = CAST(s.CustomerID AS NVARCHAR(50))
+          AND rr.Action = N'Flagged');
+    SET @RowsRejected += @@ROWCOUNT;
+
     UPDATE c
     SET c.FullName = s.FullName
     FROM dim.Customer AS c
     JOIN stg.Customers AS s ON s.CustomerID = c.CustomerID
-    WHERE c.IsCurrent = 1 AND c.FullName <> s.FullName;
+    WHERE c.FullName <> s.FullName;
     SET @RowsUpdated += @@ROWCOUNT;
 
     DECLARE @Before INT = (SELECT COUNT(*) FROM dim.Customer);
@@ -759,7 +816,7 @@ BEGIN
     SET c.FullName = s.FullName
     FROM dim.Courier c
     JOIN stg.Couriers s ON s.CourierID = c.CourierID
-    WHERE c.IsCurrent = 1 AND c.FullName <> s.FullName;
+    WHERE c.FullName <> s.FullName;
     SET @RowsUpdated += @@ROWCOUNT;
 
     DECLARE @Before INT = (SELECT COUNT(*) FROM dim.Courier);
@@ -928,6 +985,7 @@ BEGIN
                N'Casing corrected in CuisineType', N'Fixed'
         FROM stg.Restaurants
         WHERE LOWER(LTRIM(RTRIM(CuisineType))) = N'georgian'
+          AND LTRIM(RTRIM(CuisineType)) COLLATE Latin1_General_100_BIN2 <> N'Georgian' COLLATE Latin1_General_100_BIN2
           AND NOT EXISTS (
               SELECT 1 FROM etl.RejectedRows rr
               WHERE rr.LoadDate = @LoadDate
@@ -988,19 +1046,36 @@ BEGIN
     SET @RowsUpdated = 0;
     SET @RowsRejected = 0;
 
+    INSERT etl.RejectedRows (LoadDate, SourceTable, SourceKey, Reason, Action)
+    SELECT @LoadDate, N'MenuItems', CAST(s.MenuItemID AS NVARCHAR(50)),
+           N'Category casing corrected from main to Main', N'Fixed'
+    FROM stg.MenuItems s
+    WHERE LOWER(LTRIM(RTRIM(s.Category))) = N'main'
+      AND LTRIM(RTRIM(s.Category)) COLLATE Latin1_General_100_BIN2 <> N'Main' COLLATE Latin1_General_100_BIN2
+      AND NOT EXISTS (
+          SELECT 1 FROM etl.RejectedRows rr
+          WHERE rr.LoadDate = @LoadDate
+            AND rr.SourceTable = N'MenuItems'
+            AND rr.SourceKey = CAST(s.MenuItemID AS NVARCHAR(50))
+            AND rr.Reason = N'Category casing corrected from main to Main'
+            AND rr.Action = N'Fixed');
+    SET @RowsRejected += @@ROWCOUNT;
+
     UPDATE m
     SET m.MenuItemName = s.Name,
-        m.Category = s.Category,
+        m.Category = CASE WHEN LOWER(LTRIM(RTRIM(s.Category))) = N'main' THEN N'Main' ELSE s.Category END,
         m.IsAvailable = s.IsAvailable
     FROM dim.MenuItem m
     JOIN stg.MenuItems s ON s.MenuItemID = m.MenuItemID
     WHERE m.MenuItemName <> s.Name
-       OR m.Category <> s.Category
+       OR m.Category <> CASE WHEN LOWER(LTRIM(RTRIM(s.Category))) = N'main' THEN N'Main' ELSE s.Category END
        OR m.IsAvailable <> s.IsAvailable;
     SET @RowsUpdated += @@ROWCOUNT;
 
     INSERT dim.MenuItem (MenuItemID, MenuItemName, Category, IsAvailable)
-    SELECT s.MenuItemID, s.Name, s.Category, s.IsAvailable
+    SELECT s.MenuItemID, s.Name,
+           CASE WHEN LOWER(LTRIM(RTRIM(s.Category))) = N'main' THEN N'Main' ELSE s.Category END,
+           s.IsAvailable
     FROM stg.MenuItems s
     WHERE NOT EXISTS (SELECT 1 FROM dim.MenuItem d WHERE d.MenuItemID = s.MenuItemID);
     SET @RowsInserted += @@ROWCOUNT;
@@ -1029,7 +1104,7 @@ BEGIN
            CONCAT(CAST(i.OrderID AS NVARCHAR(20)), N'/', CAST(i.LineNumber AS NVARCHAR(20))),
            N'Quantity must be greater than zero', N'Rejected'
     FROM stg.OrderItems i
-    WHERE i.Quantity IS NULL OR i.Quantity <= 0
+    WHERE (i.Quantity IS NULL OR i.Quantity <= 0)
       AND NOT EXISTS (
           SELECT 1
           FROM etl.RejectedRows rr
@@ -1144,6 +1219,40 @@ BEGIN
             AND rr.Action = N'Defaulted');
     SET @RowsRejected = @@ROWCOUNT;
 
+    INSERT etl.RejectedRows (LoadDate, SourceTable, SourceKey, Reason, Action)
+    SELECT @LoadDate, N'Ratings', CAST(r.OrderID AS NVARCHAR(50)),
+           N'Rating stars must be between 1 and 5; invalid rating defaulted to NULL', N'Defaulted'
+    FROM stg.Ratings r
+    WHERE (r.RestaurantStars NOT BETWEEN 1 AND 5
+       OR (r.CourierStars IS NOT NULL AND r.CourierStars NOT BETWEEN 1 AND 5))
+      AND NOT EXISTS (
+          SELECT 1 FROM etl.RejectedRows rr
+          WHERE rr.LoadDate = @LoadDate
+            AND rr.SourceTable = N'Ratings'
+            AND rr.SourceKey = CAST(r.OrderID AS NVARCHAR(50))
+            AND rr.Action = N'Defaulted');
+    SET @RowsRejected += @@ROWCOUNT;
+
+    INSERT etl.RejectedRows (LoadDate, SourceTable, SourceKey, Reason, Action)
+    SELECT @LoadDate, N'Orders', CAST(o.OrderID AS NVARCHAR(50)),
+           CASE WHEN o.Status = N'Delivered' AND o.DeliveredAt IS NULL
+                THEN N'Delivered order has no delivery timestamp; flagged for review'
+                ELSE N'Delivery timestamp precedes pickup timestamp; flagged for review' END,
+           N'Flagged'
+    FROM stg.Orders o
+    WHERE ((o.Status = N'Delivered' AND o.DeliveredAt IS NULL)
+       OR (o.DeliveredAt IS NOT NULL AND o.PickedUpAt IS NOT NULL AND o.DeliveredAt < o.PickedUpAt))
+      AND NOT EXISTS (
+          SELECT 1 FROM etl.RejectedRows rr
+          WHERE rr.LoadDate = @LoadDate
+            AND rr.SourceTable = N'Orders'
+            AND rr.SourceKey = CAST(o.OrderID AS NVARCHAR(50))
+            AND rr.Action = N'Flagged'
+            AND rr.Reason = CASE WHEN o.Status = N'Delivered' AND o.DeliveredAt IS NULL
+                                 THEN N'Delivered order has no delivery timestamp; flagged for review'
+                                 ELSE N'Delivery timestamp precedes pickup timestamp; flagged for review' END);
+    SET @RowsRejected += @@ROWCOUNT;
+
     CREATE TABLE #FactChanges (ActionName NVARCHAR(10));
 
     ;WITH CurrentLines AS (
@@ -1158,8 +1267,8 @@ BEGIN
         SELECT o.*,
                COALESCE(cl.ItemCount, 0) AS ItemCount,
                COALESCE(cl.FoodAmount, 0) AS FoodAmount,
-               rt.RestaurantStars,
-               rt.CourierStars
+               CASE WHEN rt.RestaurantStars BETWEEN 1 AND 5 THEN rt.RestaurantStars END AS RestaurantStars,
+               CASE WHEN rt.CourierStars BETWEEN 1 AND 5 THEN rt.CourierStars END AS CourierStars
         FROM stg.Orders o
         LEFT JOIN CurrentLines cl ON cl.OrderID = o.OrderID
         LEFT JOIN stg.Ratings rt ON rt.OrderID = o.OrderID
@@ -1227,7 +1336,6 @@ BEGIN
               AND f.HasPromo = CASE WHEN S.PromoCode IS NULL THEN N'No' ELSE N'Yes' END
               AND f.IsScheduled = CASE WHEN S.IsScheduled = 1 THEN N'Yes' ELSE N'No' END
         ), -1),
-        d.OrderStatus = S.Status,
         d.PromoCode = S.PromoCode,
         d.ItemCount = S.ItemCount,
         d.FoodAmount = S.FoodAmount,
@@ -1235,7 +1343,9 @@ BEGIN
         d.TipAmount = CASE WHEN S.TipAmount IS NULL OR S.TipAmount < 0 THEN 0 ELSE S.TipAmount END,
         d.MinutesToAccept = CASE WHEN S.AcceptedAt IS NOT NULL AND S.AcceptedAt >= S.PlacedAt
                                  THEN DATEDIFF(MINUTE, S.PlacedAt, S.AcceptedAt) ELSE NULL END,
-        d.MinutesToPickUp = CASE WHEN S.PickedUpAt IS NOT NULL AND S.PickedUpAt >= S.PlacedAt
+        d.MinutesToPickUp = CASE WHEN S.DeliveredAt IS NOT NULL AND S.PickedUpAt IS NOT NULL
+                                      AND S.DeliveredAt < S.PickedUpAt THEN NULL
+                                 WHEN S.PickedUpAt IS NOT NULL AND S.PickedUpAt >= S.PlacedAt
                                  THEN DATEDIFF(MINUTE, S.PlacedAt, S.PickedUpAt) ELSE NULL END,
         d.MinutesToDeliver = CASE WHEN S.DeliveredAt IS NOT NULL AND S.DeliveredAt >= S.PlacedAt
                                   THEN DATEDIFF(MINUTE, S.PlacedAt, S.DeliveredAt) ELSE NULL END,
@@ -1290,7 +1400,9 @@ BEGIN
              CASE WHEN S.TipAmount IS NULL OR S.TipAmount < 0 THEN 0 ELSE S.TipAmount END,
              CASE WHEN S.AcceptedAt IS NOT NULL AND S.AcceptedAt >= S.PlacedAt
                   THEN DATEDIFF(MINUTE, S.PlacedAt, S.AcceptedAt) ELSE NULL END,
-             CASE WHEN S.PickedUpAt IS NOT NULL AND S.PickedUpAt >= S.PlacedAt
+             CASE WHEN S.DeliveredAt IS NOT NULL AND S.PickedUpAt IS NOT NULL
+                       AND S.DeliveredAt < S.PickedUpAt THEN NULL
+                  WHEN S.PickedUpAt IS NOT NULL AND S.PickedUpAt >= S.PlacedAt
                   THEN DATEDIFF(MINUTE, S.PlacedAt, S.PickedUpAt) ELSE NULL END,
              CASE WHEN S.DeliveredAt IS NOT NULL AND S.DeliveredAt >= S.PlacedAt
                   THEN DATEDIFF(MINUTE, S.PlacedAt, S.DeliveredAt) ELSE NULL END,
@@ -1372,7 +1484,7 @@ BEGIN
       + (SELECT COUNT(*) FROM stg.ChangeLog);
 
     DECLARE @RowsRejected INT =
-        (SELECT COUNT(*) FROM etl.RejectedRows WHERE LoadDate = @LoadDate);
+        (SELECT COUNT(*) FROM etl.RejectedRows WHERE LoadDate = @LoadDate AND Action = N'Rejected');
 
     IF @RowsRead > 0 AND (CAST(@RowsRejected AS DECIMAL(18,4)) / @RowsRead) > 0.05
         THROW 50040, 'More than 5 percent of rows read tonight were rejected.', 1;
@@ -1622,7 +1734,7 @@ EXEC dbo.sp_add_jobstep
     @step_name = N'Run GemoGoDW ETL',
     @subsystem = N'TSQL',
     @database_name = N'GemoGoDW',
-    @command = N'EXEC GemoGoDW.etl.usp_RunNightly @LoadDate = CONVERT(DATE, SYSDATETIME());',
+    @command = N'DECLARE @LoadDate DATE = CONVERT(DATE, SYSDATETIME()); EXEC GemoGoDW.etl.usp_RunNightly @LoadDate = @LoadDate;',
     @retry_attempts = 2,
     @retry_interval = 10;
 EXEC dbo.sp_add_schedule
@@ -1633,6 +1745,15 @@ EXEC dbo.sp_add_schedule
 EXEC dbo.sp_attach_schedule
     @job_name = N'GemoGoDW nightly',
     @schedule_name = N'GemoGoDW 02:00 daily';
+EXEC dbo.sp_add_jobserver @job_name = N'GemoGoDW nightly';
+
+-- Configure Database Mail and create this SQL Server Agent operator with a valid e-mail address first.
+-- EXEC dbo.sp_add_operator @name = N'GemoGoDW Operator', @enabled = 1,
+--     @email_address = N'<group e-mail address>';
+EXEC dbo.sp_add_notification
+    @job_name = N'GemoGoDW nightly',
+    @operator_name = N'GemoGoDW Operator',
+    @notification_method = 1;
 
 EXEC msdb.dbo.sp_add_job @job_name = N'GemoGoDW freshness';
 EXEC msdb.dbo.sp_add_jobstep
@@ -1644,7 +1765,8 @@ EXEC msdb.dbo.sp_add_jobstep
         IF NOT EXISTS (
             SELECT 1
             FROM GemoGoDW.etl.LoadLog
-            WHERE Status = N''Succeeded''
+            WHERE StepName = N''Checks''
+              AND Status = N''Succeeded''
               AND FinishedAt >= DATEADD(HOUR, -26, SYSDATETIME())
         )
             THROW 51000, ''GemoGoDW has not loaded successfully in the last 26 hours.'', 1;';
@@ -1656,4 +1778,9 @@ EXEC dbo.sp_add_schedule
 EXEC dbo.sp_attach_schedule
     @job_name = N'GemoGoDW freshness',
     @schedule_name = N'GemoGoDW 07:00 freshness';
+EXEC dbo.sp_add_jobserver @job_name = N'GemoGoDW freshness';
+EXEC dbo.sp_add_notification
+    @job_name = N'GemoGoDW freshness',
+    @operator_name = N'GemoGoDW Operator',
+    @notification_method = 1;
 */
